@@ -18,6 +18,7 @@ SCOPES = [
 ]
 
 BLOG_ID_CONFIGURADO = '3318214309328221768'
+ARCHIVO_PLAYLIST_JSON = 'playlist.json'
 
 # Canal específico de Radio Al Son Del 23 (filtro estricto por programas)
 CANAL_SON_DEL_23 = 'UCCoHvADohOJ0sWevJBZ9h9A'
@@ -63,17 +64,17 @@ CANALES_GENERALES = [
 ]
 
 # ---------------------------------------------------------
-# 2. Autenticación y Notificaciones
+# 2. Autenticación, JSON, Blogger y Notificaciones
 # ---------------------------------------------------------
 def obtener_credenciales():
     token_env = os.environ.get('GOOGLE_TOKEN_JSON')
     if token_env:
         info_token = json.loads(token_env)
         return Credentials.from_authorized_user_info(info_token, SCOPES)
-    
+
     if os.path.exists('token.json'):
         return Credentials.from_authorized_user_file('token.json', SCOPES)
-    
+
     raise FileNotFoundError("No se encontraron credenciales en GOOGLE_TOKEN_JSON ni en token.json")
 
 def canal_id_a_playlist_uploads(canal_id):
@@ -81,22 +82,35 @@ def canal_id_a_playlist_uploads(canal_id):
         return 'UU' + canal_id[2:]
     return canal_id
 
+def guardar_playlist_json(playlist_id, titulo_playlist, ruta_archivo=ARCHIVO_PLAYLIST_JSON):
+    try:
+        datos = {
+            "playlistSemanalID": playlist_id,
+            "titulo": titulo_playlist,
+            "actualizado_en": datetime.datetime.now(datetime.timezone.utc).isoformat()
+        }
+        with open(ruta_archivo, "w", encoding="utf-8") as archivo:
+            json.dump(datos, archivo, ensure_ascii=False, indent=2)
+        print(f"✅ Archivo '{ruta_archivo}' actualizado con playlistSemanalID: {playlist_id}")
+    except Exception as e:
+        print(f"❌ Error al escribir '{ruta_archivo}': {e}")
+
 def enviar_notificaciones_telegram(mensaje):
     token = os.environ.get('TELEGRAM_BOT_TOKEN')
     chats_destino = ["5164937007", "-1002636268384"]
-    
+
     if not token:
         print("Telegram no configurado.")
         return
-    
+
     for chat_id in chats_destino:
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         data = urllib.parse.urlencode({
-            'chat_id': chat_id, 
-            'text': mensaje, 
+            'chat_id': chat_id,
+            'text': mensaje,
             'parse_mode': 'Markdown'
         }).encode('utf-8')
-        
+
         try:
             req = urllib.request.Request(url, data=data)
             with urllib.request.urlopen(req) as response:
@@ -107,30 +121,37 @@ def enviar_notificaciones_telegram(mensaje):
 def actualizar_reproductor_en_blogger(blogger, blog_id, nuevo_playlist_id):
     try:
         print("Buscando la entrada del reproductor inteligente en Blogger...")
-        posts = blogger.posts().list(blogId=blog_id, q="playlistSemanalID").execute()
-        
-        if 'items' in posts and len(posts['items']) > 0:
-            post = posts['items'][0]
-            post_id = post['id']
-            contenido_actual = post['content']
-            
+        posts = blogger.posts().list(blogId=blog_id, maxResults=50).execute()
+        items = posts.get('items', [])
+
+        post_objetivo = None
+        for item in items:
+            contenido = item.get('content', '')
+            if 'playlistSemanalID' in contenido:
+                post_objetivo = item
+                break
+
+        if post_objetivo:
+            post_id = post_objetivo['id']
+            contenido_actual = post_objetivo.get('content', '')
+
             nuevo_contenido = re.sub(
                 r'(playlistSemanalID\s*:\s*["\'])([^"\']+)(["\'])',
                 r'\1' + nuevo_playlist_id + r'\3',
                 contenido_actual
             )
-            
+
             if nuevo_contenido != contenido_actual:
                 blogger.posts().patch(
                     blogId=blog_id,
                     postId=post_id,
                     body={'content': nuevo_contenido}
                 ).execute()
-                print(f"✅ Reproductor inteligente actualizado en Blogger con la playlist: {nuevo_playlist_id}")
+                print(f"✅ Reproductor en entrada de Blogger actualizado con la playlist: {nuevo_playlist_id}")
             else:
-                print("ℹ️ El reproductor ya tenía asignado este ID de playlist.")
+                print("ℹ️ La entrada del reproductor ya tenía asignado este ID de playlist.")
         else:
-            print("⚠️ No se encontró la entrada con 'playlistSemanalID' en Blogger.")
+            print("⚠️ No se encontró ninguna entrada con 'playlistSemanalID' en Blogger.")
     except Exception as e:
         print(f"❌ Error al intentar actualizar el reproductor en Blogger: {e}")
 
@@ -178,7 +199,7 @@ def main():
             snippet = item['snippet']
             pub_str = snippet['publishedAt']
             pub_dt = datetime.datetime.fromisoformat(pub_str.replace('Z', '+00:00'))
-            
+
             titulo_original = snippet['title']
             titulo_lower = titulo_original.lower()
             if any(prog in titulo_lower for prog in PROGRAMAS_SON_DEL_23):
@@ -214,13 +235,13 @@ def main():
                 snippet = item['snippet']
                 pub_str = snippet['publishedAt']
                 pub_dt = datetime.datetime.fromisoformat(pub_str.replace('Z', '+00:00'))
-                
+
                 titulo_original = snippet['title']
                 vid = snippet['resourceId']['videoId']
                 videos_canal.append({'title': titulo_original, 'id': vid, 'fecha': pub_dt})
 
             recientes = [v for v in videos_canal if v['fecha'] >= hace_siete_dias]
-            
+
             agregados_del_canal = 0
             if recientes:
                 for v in recientes:
@@ -229,7 +250,7 @@ def main():
                     if not any(x['id'] == v['id'] for x in videos_recolectados):
                         videos_recolectados.append(v)
                         agregados_del_canal += 1
-            
+
             if agregados_del_canal == 0 and videos_canal:
                 videos_canal.sort(key=lambda x: x['fecha'], reverse=True)
                 for v_viejo in videos_canal:
@@ -251,7 +272,7 @@ def main():
     # 4. Crear Playlist en YouTube
     # ---------------------------------------------------------
     nombre_playlist = f"Resumen Comunal Semanal - {fecha_hoy.strftime('%d/%m/%Y')}"
-    
+
     playlist = youtube.playlists().insert(
         part='snippet,status',
         body={
@@ -268,6 +289,10 @@ def main():
     playlist_id = playlist['id']
     print(f"Playlist creada con éxito. ID: {playlist_id}")
 
+    # Guardar JSON para que los gadgets lean el nuevo ID tras el push de GitHub Actions
+    guardar_playlist_json(playlist_id, nombre_playlist, ARCHIVO_PLAYLIST_JSON)
+
+    # Intentar actualizar entrada del reproductor si existe en Blogger
     actualizar_reproductor_en_blogger(blogger, blog_id, playlist_id)
 
     for video_item in videos_recolectados:
@@ -293,9 +318,9 @@ def main():
     # 5. Publicar en Blogger (Con mensaje de reconocimiento)
     # ---------------------------------------------------------
     codigo_iframe = f'''<div style="position: relative; width: 100%; padding-bottom: 56.25%; height: 0; background: #000; border-radius: 8px; overflow: hidden;">
-    <iframe style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0;" 
-            src="https://www.youtube.com/embed/videoseries?list={playlist_id}&autoplay=1" 
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" 
+    <iframe style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0;"
+            src="https://www.youtube.com/embed/videoseries?list={playlist_id}&autoplay=1"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
             allowfullscreen>
     </iframe>
 </div>'''
