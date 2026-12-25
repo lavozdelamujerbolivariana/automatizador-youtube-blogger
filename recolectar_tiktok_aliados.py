@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -33,19 +34,19 @@ def extraer_id(entrada: dict) -> str:
     return m.group(1) if m else ""
 
 
-def dentro_de_semana(entrada: dict, limite_dt: dt.datetime) -> bool:
+def estado_fecha(entrada: dict, limite_dt: dt.datetime) -> str:
     ts = entrada.get("timestamp")
     if isinstance(ts, (int, float)) and ts > 0:
         fecha = dt.datetime.fromtimestamp(ts, tz=TZ_CARACAS)
-        return fecha >= limite_dt
+        return "reciente" if fecha >= limite_dt else "antiguo"
     upload_date = str(entrada.get("upload_date") or "").strip()
     if re.fullmatch(r"\d{8}", upload_date):
         fecha = dt.datetime.strptime(upload_date, "%Y%m%d").replace(tzinfo=TZ_CARACAS)
-        return fecha >= limite_dt
-    return False
+        return "reciente" if fecha >= limite_dt else "antiguo"
+    return "sin_fecha"
 
 
-def consultar_perfil_ytdlp(usuario: str) -> list[dict]:
+def consultar_perfil_ytdlp(usuario: str) -> tuple[list[dict], str]:
     url = f"https://www.tiktok.com/@{usuario}"
     cmd = [
         "yt-dlp",
@@ -56,17 +57,26 @@ def consultar_perfil_ytdlp(usuario: str) -> list[dict]:
         url,
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=35, check=False)
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return []
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+    except FileNotFoundError:
+        return [], "yt-dlp no instalado"
+    except subprocess.TimeoutExpired:
+        return [], "timeout"
+
     if proc.returncode != 0 or not proc.stdout.strip():
-        return []
+        err = (proc.stderr or "").strip().splitlines()
+        motivo = err[-1][:120] if err else f"exit={proc.returncode}"
+        return [], motivo
+
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return []
+        return [], "json_invalido"
+
     entries = data.get("entries")
-    return entries if isinstance(entries, list) else []
+    if not isinstance(entries, list) or not entries:
+        return [], "sin_entradas"
+    return entries, "ok"
 
 
 def main() -> int:
@@ -81,44 +91,76 @@ def main() -> int:
     limite = ahora - dt.timedelta(days=VENTANA_DIAS)
 
     ids_semana = []
+    ids_sin_fecha = []
     fallidos = []
 
-    for usuario in dict.fromkeys(ALIADOS):
-        entradas = consultar_perfil_ytdlp(usuario)
-        elegido = ""
+    usuarios = list(dict.fromkeys(ALIADOS))
+    for idx, usuario in enumerate(usuarios):
+        entradas, estado = consultar_perfil_ytdlp(usuario)
+        elegido_reciente = ""
+        elegido_sin_fecha = ""
+
         for item in entradas:
             if not isinstance(item, dict):
                 continue
-            if dentro_de_semana(item, limite):
-                vid = extraer_id(item)
-                if vid:
-                    elegido = vid
-                    break
-        if elegido and elegido not in ids_semana:
-            ids_semana.append(elegido)
+            vid = extraer_id(item)
+            if not vid:
+                continue
+            marca = estado_fecha(item, limite)
+            if marca == "reciente" and not elegido_reciente:
+                elegido_reciente = vid
+                break
+            if marca == "sin_fecha" and not elegido_sin_fecha:
+                elegido_sin_fecha = vid
+
+        if elegido_reciente:
+            if elegido_reciente not in ids_semana:
+                ids_semana.append(elegido_reciente)
+            print(f"[OK] {usuario} -> {elegido_reciente} (reciente)")
+        elif elegido_sin_fecha:
+            if elegido_sin_fecha not in ids_sin_fecha:
+                ids_sin_fecha.append(elegido_sin_fecha)
+            print(f"[SIN_FECHA] {usuario} -> {elegido_sin_fecha}")
         else:
             fallidos.append(usuario)
+            print(f"[FALLO] {usuario} -> {estado}")
 
-    # Respaldo: si hubo bloqueos, conserva IDs previos válidos sin superar MAX_VIDEOS
+        if idx < len(usuarios) - 1:
+            time.sleep(1.0)
+
+    combinados = list(ids_semana)
+    for vid in ids_sin_fecha:
+        if len(combinados) >= MAX_VIDEOS:
+            break
+        if vid not in combinados:
+            combinados.append(vid)
+
     ids_previos = [
         str(x).strip()
         for x in (previo.get("tiktokVideos") or [])
         if str(x).strip().isdigit()
     ]
     for vid in ids_previos:
-        if len(ids_semana) >= MAX_VIDEOS:
+        if len(combinados) >= MAX_VIDEOS:
             break
-        if vid not in ids_semana:
-            ids_semana.append(vid)
+        if vid not in combinados:
+            combinados.append(vid)
+
+    final_ids = combinados[:MAX_VIDEOS]
+    cambio_ids = final_ids != ids_previos
 
     payload = {
         "playlistSemanalID": previo.get("playlistSemanalID", "PLRZynffBs6Hg"),
-        "tiktokVideos": ids_semana[:MAX_VIDEOS],
-        "actualizadoEnCaracas": ahora.isoformat(),
+        "tiktokVideos": final_ids,
+        "actualizadoEnCaracas": ahora.isoformat() if cambio_ids else previo.get("actualizadoEnCaracas", ahora.isoformat()),
         "perfilesSinRecoleccion": fallidos,
     }
     SALIDA_JSON.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Guardados {len(payload['tiktokVideos'])} IDs. Sin recolección: {len(fallidos)}")
+    print(
+        f"Guardados {len(final_ids)} IDs "
+        f"(nuevos_semana={len(ids_semana)}, sin_fecha={len(ids_sin_fecha)}, "
+        f"cambio_ids={cambio_ids}). Sin recolección: {len(fallidos)}"
+    )
     return 0
 
 
